@@ -1,0 +1,92 @@
+name: Betterleaks synthetic safety test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  synthetic-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Install pinned Cosign for release verification
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6
+        with:
+          cosign-release: 'v3.0.6'
+
+      - name: Verify and test the public Betterleaks binary using fake data only
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          tmp="$(mktemp -d)"
+          trap 'rm -rf -- "$tmp"' EXIT
+          cd "$tmp"
+          base='https://github.com/betterleaks/betterleaks/releases/download/v1.10.1'
+          for file in checksums.txt checksums.txt.sigstore.json betterleaks_1.10.1_linux_x64.tar.gz; do
+            curl --fail --location --silent --show-error --retry 2 --output "$file" "$base/$file"
+          done
+          printf '%s  %s\n' \
+            '8feef090f9f95bb4a44d8f25a720da99b728605872c8dd1fcd4ea15d1b92f3ce' checksums.txt \
+            'dc5bf31159ef6ed9d502a6ca3518be25afe0934659eccc528b9dbaf2660330bc' checksums.txt.sigstore.json \
+            'c174b42d7aa60caf58c0c3e555c0e4bed01fe6b0d99a412bce777b5af4ce913e' betterleaks_1.10.1_linux_x64.tar.gz \
+            | sha256sum --check --status
+          if ! cosign verify-blob \
+            --bundle checksums.txt.sigstore.json \
+            --certificate-identity 'https://github.com/betterleaks/betterleaks/.github/workflows/release.yml@refs/tags/v1.10.1' \
+            --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
+            checksums.txt > /dev/null 2>&1; then
+            echo 'STOP:RELEASE_SIGNATURE_FAILED'
+            exit 1
+          fi
+          sha256sum --check --ignore-missing --status checksums.txt
+          echo 'PASS:PUBLIC_RELEASE_VERIFIED'
+
+          tar -xzf betterleaks_1.10.1_linux_x64.tar.gz
+          if [[ ! -x ./betterleaks ]]; then
+            echo 'STOP:BINARY_MISSING'
+            exit 1
+          fi
+
+          python3 - <<'PY'
+          import secrets, string
+          chars = string.ascii_letters + string.digits
+          fake_token = 'ghp_' + ''.join(secrets.choice(chars) for _ in range(36))
+          with open('fake-positive.txt', 'w', encoding='utf-8') as f:
+              f.write('token = ' + fake_token + '\n')
+          with open('clean-negative.txt', 'w', encoding='utf-8') as f:
+              f.write('A harmless demonstration note without credentials.\n')
+          with open('expected-fake-token.txt', 'w', encoding='utf-8') as f:
+              f.write(fake_token)
+          PY
+
+          set +e
+          ./betterleaks --no-banner --verbose --redact=100 --validation=false --timeout 20 dir ./fake-positive.txt >positive.log 2>&1
+          positive_rc=$?
+          ./betterleaks --no-banner --redact=100 --validation=false --timeout 20 dir ./clean-negative.txt >negative.log 2>&1
+          negative_rc=$?
+          set -e
+
+          fake_token="$(cat expected-fake-token.txt)"
+          if grep -Fq -- "$fake_token" positive.log || grep -Fq -- "$fake_token" negative.log; then
+            echo 'STOP:REDACTION_FAILED'
+            exit 1
+          fi
+          if [[ "$positive_rc" -ne 1 ]]; then
+            echo 'STOP:POSITIVE_CASE_FAILED'
+            exit 1
+          fi
+          if ! grep -Fq 'github-pat' positive.log; then
+            echo 'STOP:EXPECTED_RULE_NOT_REPORTED'
+            exit 1
+          fi
+          if [[ "$negative_rc" -ne 0 ]]; then
+            echo 'STOP:NEGATIVE_CASE_FAILED'
+            exit 1
+          fi
+          echo 'PASS:FAKE_SECRET_DETECTED'
+          echo 'PASS:CLEAN_FILE_ACCEPTED'
+          echo 'PASS:FAKE_SECRET_NOT_EXPOSED_IN_LOG'
+          echo 'PASS:SYNTHETIC_TEST_COMPLETE'
