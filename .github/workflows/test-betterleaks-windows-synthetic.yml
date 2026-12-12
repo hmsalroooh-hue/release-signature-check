@@ -1,1 +1,97 @@
 
+name: Betterleaks Windows synthetic safety test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify-release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Install pinned Cosign
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6
+        with:
+          cosign-release: 'v3.0.6'
+
+      - name: Verify signed checksums and Windows ZIP digest
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          tmp="$(mktemp -d)"
+          trap 'rm -rf -- "$tmp"' EXIT
+          cd "$tmp"
+          base='https://github.com/betterleaks/betterleaks/releases/download/v1.10.1'
+          for file in checksums.txt checksums.txt.sigstore.json; do
+            curl --fail --location --silent --show-error --retry 2 --output "$file" "$base/$file"
+          done
+          printf '%s  %s\n' \
+            '8feef090f9f95bb4a44d8f25a720da99b728605872c8dd1fcd4ea15d1b92f3ce' checksums.txt \
+            'dc5bf31159ef6ed9d502a6ca3518be25afe0934659eccc528b9dbaf2660330bc' checksums.txt.sigstore.json \
+            | sha256sum --check --status
+          if ! cosign verify-blob \
+              --bundle checksums.txt.sigstore.json \
+              --certificate-identity 'https://github.com/betterleaks/betterleaks/.github/workflows/release.yml@refs/tags/v1.10.1' \
+              --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
+              checksums.txt > /dev/null 2>&1; then
+            echo 'STOP:RELEASE_SIGNATURE_FAILED'
+            exit 1
+          fi
+          if ! grep -Fq -- '53d4b37635a999992fb8e1d79f8215279315cbb3b4139314289b69407e79143d  betterleaks_1.10.1_windows_x64.zip' checksums.txt; then
+            echo 'STOP:WINDOWS_ASSET_NOT_IN_SIGNED_CHECKSUMS'
+            exit 1
+          fi
+          echo 'PASS:PUBLIC_WINDOWS_RELEASE_VERIFIED'
+
+  windows-synthetic:
+    needs: verify-release
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - name: Test Windows x64 binary with fake data only
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $ProgressPreference = 'SilentlyContinue'
+          $tmp = Join-Path $env:RUNNER_TEMP ('betterleaks-synthetic-' + [guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $tmp -Force | Out-Null
+          try {
+            $zip = Join-Path $tmp 'betterleaks_1.10.1_windows_x64.zip'
+            $url = 'https://github.com/betterleaks/betterleaks/releases/download/v1.10.1/betterleaks_1.10.1_windows_x64.zip'
+            Invoke-WebRequest -Uri $url -OutFile $zip
+            $expected = '53d4b37635a999992fb8e1d79f8215279315cbb3b4139314289b69407e79143d'
+            $actual = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actual -ne $expected) { throw 'STOP:WINDOWS_ZIP_HASH_MISMATCH' }
+            Write-Output 'PASS:WINDOWS_ZIP_SHA256_MATCH'
+
+            $extracted = Join-Path $tmp 'unpacked'
+            Expand-Archive -LiteralPath $zip -DestinationPath $extracted
+            $matches = @(Get-ChildItem -LiteralPath $extracted -Filter 'betterleaks.exe' -File -Recurse)
+            if ($matches.Count -ne 1) { throw 'STOP:WINDOWS_BINARY_NOT_UNIQUE' }
+            $exe = $matches[0].FullName
+
+            $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+            try {
+              $random = [byte[]]::new(36)
+              $rng.GetBytes($random)
+            }
+            finally { $rng.Dispose() }
+            $alphabet = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
+            $token = 'ghp_' + (-join ($random | ForEach-Object { $alphabet[[int]($_ % $alphabet.Length)] }))
+            $positive = Join-Path $tmp 'fake-positive.txt'
+            $negative = Join-Path $tmp 'clean-negative.txt'
+            [System.IO.File]::WriteAllText($positive, "token = $token`n")
+            [System.IO.File]::WriteAllText($negative, "A harmless demonstration note without credentials.`n")
+
+            # Capture output in memory only: never print findings or token to Actions logs.
+            $positiveOutput = (& $exe --no-banner --verbose --redact=100 --validation=false --timeout 20 dir $positive 2>&1 | Out-String)
+            $positiveExit = $LASTEXITCODE
+            $negativeOutput = (& $exe --no-banner --redact=100 --validation=false --timeout 20 dir $negative 2>&1 | Out-String)
+            $negativeExit = $LASTEXITCODE
+
+            if ($positiveOutput.Contains($token) -or $negativeOutput.Contains($token)) { throw 'STOP:SYNTHETIC_REDACTION_FAILED' }
