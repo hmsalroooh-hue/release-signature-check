@@ -94,3 +94,26 @@ jobs:
             $negativeExit = $LASTEXITCODE
 
             if ($positiveOutput.Contains($token) -or $negativeOutput.Contains($token)) { throw 'STOP:SYNTHETIC_REDACTION_FAILED' }
+            
+            if ($positiveExit -ne 1) { throw 'STOP:SYNTHETIC_POSITIVE_FAILED' }
+            if (-not $positiveOutput.Contains('github-pat')) { throw 'STOP:EXPECTED_RULE_NOT_REPORTED' }
+            if ($negativeExit -ne 0) { throw 'STOP:SYNTHETIC_NEGATIVE_FAILED' }
+
+            Write-Output 'PASS:WINDOWS_FAKE_SECRET_DETECTED'
+            Write-Output 'PASS:WINDOWS_CLEAN_FILE_ACCEPTED'
+            Write-Output 'PASS:WINDOWS_FAKE_SECRET_NOT_EXPOSED_IN_LOG'
+            Write-Output 'PASS:WINDOWS_SYNTHETIC_TEST_COMPLETE'
+          }
+          catch {
+            if ($_.Exception.Message -like 'STOP:*') {
+              Write-Output $_.Exception.Message
+            }
+            else {
+              Write-Output 'STOP:WINDOWS_TEST_ERROR'
+            }
+            exit 1
+          }
+          finally {
+            Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+          }
+
